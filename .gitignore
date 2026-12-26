@@ -1,0 +1,10 @@
+
+.env
+.env.*
+!.env.example
+node_modules/
+.DS_Store
+npm-debug.log*
+
+# Local database: contains accounts and the login secret
+data/
