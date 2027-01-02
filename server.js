@@ -70,13 +70,23 @@ function alertCircle(p, type, msg) {
 const snoozes = {};
 const key = (it, p) => `${p.id}|${it.medId}|${it.date}|${it.time}`;
 function scheduleFor(p, date) {
-  const wd = new Date(date + 'T00:00:00').getDay(), out = [];
-  db.meds.filter(m => m.userId === p.id && m.active && m.start <= date && (!m.days || !m.days.length || m.days.includes(wd))).forEach(m =>
-    m.times.forEach(time => {
-      const l = db.logs.find(x => x.medId === m.id && x.date === date && x.time === time);
-      out.push({ medId: m.id, name: m.name, dose: m.dose, form: m.form, color: m.color, perDose: m.perDose, notes: m.notes, time, date, ts: at(date, time), log: l || null });
-    }));
+  const today = ymd(new Date()), out = [];
+  db.meds.filter(m => m.userId === p.id && m.start <= date).forEach(m => {
+    const logs = db.logs.filter(x => x.medId === m.id && x.date === date && (m.active || date < today || x.status === 'taken'));
+    const add = (time, l) => out.push({ medId: m.id, name: m.name, dose: m.dose, form: m.form, color: m.color, perDose: m.perDose, notes: m.notes, time, date, ts: at(date, time), log: l || null });
+    // Logged doses always count, even if the medicine was later moved, edited or removed.
+    logs.forEach(l => add(l.time, l));
+    if (m.active && onDay(m, date)) m.times.forEach(time => {
+      if (!logs.some(l => l.time === time) && at(date, time) >= ((m.since && m.since[time]) || 0)) add(time);
+    });
+  });
   return out.sort((a, b) => a.ts - b.ts);
+}
+const onDay = (m, date) => !m.days || !m.days.length || m.days.includes(new Date(date + 'T00:00:00').getDay());
+// Today's doses, plus any from late yesterday that can still be taken.
+function currentItems(p) {
+  const today = ymd(new Date());
+  return [...scheduleFor(p, addDays(today, -1)).filter(it => ['due', 'snoozed'].includes(statusOf(it, p))), ...scheduleFor(p, today)];
 }
 function statusOf(it, p, now = Date.now()) {
   if (it.log) return it.log.status;
@@ -84,14 +94,31 @@ function statusOf(it, p, now = Date.now()) {
   if (now < it.ts + sn) return sn ? 'snoozed' : 'upcoming';
   return now < it.ts + sn + p.grace * 60000 ? 'due' : 'missed';
 }
+const bad = msg => Object.assign(new Error(msg), { status: 400 });
+const TIME = /^([01]\d|2[0-3]):[0-5]\d$/;
+const thisMinute = () => Math.floor(Date.now() / 60000) * 60000;
+// m.since[time] = when that reminder time came into force, so edits never rewrite the past.
+function editMed(m, b) {
+  const today = ymd(new Date()), now = thisMinute(), old = m.since || {}, wasToday = onDay(m, today);
+  const daysChanged = [...(m.days || [])].sort().join() !== [...b.days].sort().join();
+  const movedDone = m.times.some(t => !b.times.includes(t) && db.logs.some(l => l.medId === m.id && l.date === today && l.time === t && l.status !== 'missed'));
+  const since = {};
+  b.times.forEach(t => {
+    if (!m.times.includes(t)) since[t] = movedDone ? at(addDays(today, 1), '00:00') : now; // already took today's dose: start tomorrow
+    else if (daysChanged) since[t] = Math.max(old[t] || 0, wasToday ? at(today, '00:00') : now);
+    else if (old[t]) since[t] = old[t];
+  });
+  Object.assign(m, b, { since }); save();
+}
 function addMed(p, b) {
   const m = { id: uid(), userId: p.id, ...medBody(b), start: ymd(new Date()), active: true, createdAt: Date.now() };
-  if (!m.name || !m.times.length) throw new Error('A medicine needs a name and at least one time.');
+  if (!m.name || !m.times.length) throw bad('A medicine needs a name and at least one time.');
+  m.since = Object.fromEntries(m.times.map(t => [t, thisMinute()])); // times already past today start tomorrow
   db.meds.push(m); save(); return m;
 }
 const medBody = b => ({
   name: String(b.name || '').trim().slice(0, 60), dose: String(b.dose || '').slice(0, 30), form: b.form || 'tablet', color: b.color || '#A71F13',
-  times: [...new Set((b.times || []).filter(t => /^\d{2}:\d{2}$/.test(t)))].sort(),
+  times: [...new Set((b.times || []).filter(t => TIME.test(t)))].sort(),
   days: (b.days || []).map(Number).filter(d => d >= 0 && d < 7), stock: Math.max(0, +b.stock || 0),
   perDose: Math.max(1, +b.perDose || 1), notes: String(b.notes || '').slice(0, 200)
 });
@@ -99,6 +126,7 @@ const medBody = b => ({
 function recordDose(p, { medId, time, date, status = 'taken', via = 'app' }) {
   const m = db.meds.find(x => x.id === medId && x.userId === p.id);
   if (!m) return { error: 'Medicine not found' };
+  if (!TIME.test(time)) return { error: 'That dose time is not valid.' };
   date = date || ymd(new Date());
   let l = db.logs.find(x => x.medId === medId && x.date === date && x.time === time);
   if (l && l.status === 'taken') return { error: 'Already logged as taken', log: l };
@@ -117,7 +145,7 @@ function recordDose(p, { medId, time, date, status = 'taken', via = 'app' }) {
   return { ok: true, log: l, xp, level: Math.floor((p.xp || 0) / 100) + 1 };
 }
 const daysLeft = m => { const per = m.times.length * m.perDose * ((m.days && m.days.length ? m.days.length : 7) / 7); return per ? Math.floor(m.stock / per) : 99; };
-const pendingItems = p => scheduleFor(p, ymd(new Date())).filter(it => !it.log || it.log.status !== 'taken');
+const pendingItems = p => currentItems(p).filter(it => !it.log || it.log.status !== 'taken');
 function takeByName(p, name, via = 'voice', medId) {
   let items = pendingItems(p);
   if (medId) items = items.filter(i => i.medId === medId);
@@ -132,24 +160,31 @@ function takeByName(p, name, via = 'voice', medId) {
   const it = items[0];
   return { ...recordDose(p, { medId: it.medId, time: it.time, date: it.date, via }), item: it };
 }
-function snoozeNext(p, minutes = 10) {
-  const it = scheduleFor(p, ymd(new Date())).find(i => !i.log && ['due', 'upcoming', 'snoozed'].includes(statusOf(i, p)));
-  if (!it) return null;
-  snoozes[key(it, p)] = (snoozes[key(it, p)] || 0) + minutes;
+// Snooze counts from now once a dose is due, otherwise from its scheduled time.
+function snoozeItem(p, it, minutes) {
+  minutes = Math.max(1, Math.min(180, +minutes || 10));
+  const k = key(it, p);
+  snoozes[k] = Math.max(snoozes[k] || 0, Math.ceil((Date.now() - it.ts) / 60000)) + minutes;
   notifyCircle(p, 'snooze', { name: it.name, minutes });
+}
+function snoozeNext(p, minutes = 10) {
+  const it = currentItems(p).find(i => !i.log && ['due', 'upcoming', 'snoozed'].includes(statusOf(i, p)));
+  if (!it) return null;
+  snoozeItem(p, it, minutes);
   return it;
 }
 
 // Every 10 seconds: announce due doses, mark overdue ones as missed, alert caregivers.
 const notified = new Set();
 function tick() {
-  const now = Date.now(), date = ymd(new Date());
-  db.users.filter(u => u.role === 'patient').forEach(p => scheduleFor(p, date).forEach(it => {
+  const now = Date.now(), today = ymd(new Date());
+  // Yesterday is included so late-evening doses are still caught after midnight.
+  db.users.filter(u => u.role === 'patient').forEach(p => [addDays(today, -1), today].flatMap(d => scheduleFor(p, d)).forEach(it => {
     if (it.log) return;
     const st = statusOf(it, p, now), k = key(it, p), nk = 'd' + k + (snoozes[k] || 0);
     if (st === 'due' && !notified.has(nk)) { notified.add(nk); notifyCircle(p, 'due', { medId: it.medId, name: it.name, dose: it.dose, time: it.time }); }
     if (st === 'missed') {
-      db.logs.push({ id: uid(), userId: p.id, medId: it.medId, date, time: it.time, status: 'missed', via: 'auto' });
+      db.logs.push({ id: uid(), userId: p.id, medId: it.medId, date: it.date, time: it.time, status: 'missed', via: 'auto' });
       alertCircle(p, 'missed', `${p.name} missed ${it.name} (${it.time}).`);
       notifyCircle(p, 'missed', { name: it.name, time: it.time });
       const last = db.logs.filter(l => l.userId === p.id).slice(-3);
@@ -216,7 +251,6 @@ const PAIRS = [
   ['telmisartan', 'ibuprofen', 'NSAIDs can reduce BP medicine effect and strain the kidneys.'],
   ['amlodipine', 'simvastatin', 'Amlodipine can raise simvastatin levels. Dose limits apply.'],
   ['clopidogrel', 'omeprazole', 'Omeprazole may weaken clopidogrel. A different acid reducer may be better.'],
-  ['levothyroxine', 'calcium', 'Calcium blocks thyroid pill absorption. Keep them 4 hours apart.'],
   ['thyroxine', 'calcium', 'Calcium blocks thyroid pill absorption. Keep them 4 hours apart.'],
   ['sildenafil', 'nitroglycerin', 'Dangerous drop in blood pressure. Never combine.'],
   ['metformin', 'alcohol', 'Alcohol raises the risk of lactic acidosis with metformin.'],
@@ -229,8 +263,11 @@ function interactions(meds) {
 }
 const flagVital = (t, v, v2) => t === 'bp' ? (v >= 140 || v2 >= 90 ? 'high' : v < 90 || v2 < 60 ? 'low' : 'ok') : t === 'sugar' ? (v >= 180 ? 'high' : v < 70 ? 'low' : 'ok') : 'ok';
 function addVital(p, type, value, value2) {
-  if (!['bp', 'sugar', 'weight', 'pulse', 'mood'].includes(type)) throw new Error('Unknown vital type');
-  const v = { id: uid(), userId: p.id, type, value: +value, value2: value2 != null && value2 !== '' ? +value2 : null, at: Date.now() };
+  if (!['bp', 'sugar', 'weight', 'pulse', 'mood'].includes(type)) throw bad('Unknown vital type');
+  const num = x => x == null || x === '' ? NaN : +x;
+  if (!(num(value) > 0)) throw bad('Enter the reading as a number.');
+  if (type === 'bp' && !(num(value2) > 0)) throw bad('Blood pressure needs both numbers, like 120 and 80.');
+  const v = { id: uid(), userId: p.id, type, value: +value, value2: type === 'bp' ? +value2 : null, at: Date.now() };
   v.flag = flagVital(type, v.value, v.value2); db.vitals.push(v); save();
   if (v.flag !== 'ok') alertCircle(p, 'vital', `${p.name} logged a ${v.flag} ${type === 'bp' ? 'blood pressure' : 'blood sugar'} reading (${v.value}${v.value2 ? '/' + v.value2 : ''}).`);
   return v;
@@ -242,12 +279,12 @@ const SCRIPTS = [[/[\u0900-\u097F]/, 'hi-IN'], [/[\u0C00-\u0C7F]/, 'te-IN'], [/[
 function detect(text, hint) {
   for (const [re, l] of SCRIPTS) if (re.test(text)) return l;
   const t = ' ' + text.toLowerCase() + ' ';
-  if (/\b(dawai|dawa|goli|le li|kha li|madad|mujhe|meri)\b/.test(t)) return 'hi-IN';
-  if (/\b(mandu|tisukunna|vesukunna|naaku)\b/.test(t)) return 'te-IN';
-  if (/\b(tomé|toma|mi |hoy|ayuda|siguiente|medicina|pastilla|gracias|hola)\b/.test(t)) return 'es-ES';
-  if (/\b(j'ai|je |mon |ma |prochain|médicament|bonjour|merci|aide)\b/.test(t)) return 'fr-FR';
-  if (/\b(ich|nicht|meine|nächste|hilfe|danke|tablette|hallo)\b/.test(t)) return 'de-DE';
-  if (/\b(eu |não|minha|obrigado|remédio|olá)\b/.test(t)) return 'pt-BR';
+  if (/(?<!\p{L})(dawai|dawa|goli|le li|kha li|madad|mujhe|meri)(?!\p{L})/u.test(t)) return 'hi-IN';
+  if (/(?<!\p{L})(mandu|tisukunna|vesukunna|naaku)(?!\p{L})/u.test(t)) return 'te-IN';
+  if (/(?<!\p{L})(tomé|toma|mi|hoy|ayuda|siguiente|medicina|pastilla|gracias|hola)(?!\p{L})/u.test(t)) return 'es-ES';
+  if (/(?<!\p{L})(j'ai|je|mon|ma|prochain|médicament|bonjour|merci|aide)(?!\p{L})/u.test(t)) return 'fr-FR';
+  if (/(?<!\p{L})(ich|nicht|meine|nächste|hilfe|danke|tablette|hallo)(?!\p{L})/u.test(t)) return 'de-DE';
+  if (/(?<!\p{L})(eu|não|minha|obrigado|remédio|olá)(?!\p{L})/u.test(t)) return 'pt-BR';
   return hint && hint !== 'auto' ? hint : 'en-US';
 }
 const KW = {
@@ -262,21 +299,27 @@ const KW = {
   hello: ['hello', 'hey', 'namaste', 'नमस्ते', 'హలో', 'నమస్కారం', 'hola', 'bonjour', 'hallo', 'வணக்கம்', 'مرحبا', 'good morning', 'good evening']
 };
 const T = {
-  en: { hi: n => `Hey ${n}! MedMate at your service. Pills don't take themselves (I checked).`, take: (m, x) => `Boom! ${m} logged. +${x} XP. Your future self just sent a thank-you note.`, nomatch: "Hmm, I can't spot that medicine in your list. Try saying the name as it appears in the app.", nothing: "Nothing is due right now, so no tablets needed. Enjoy the free time!", next: (m, t) => `Next up: ${m} at ${t}. I'll nudge you, promise.`, none: "You're all done for today. Absolute legend behaviour!", streak: (s, l) => `You're on a ${s}-day streak at Level ${l}. Keep that flame alive!`, sos: "Alerting your care circle right now. Stay calm, help is on the way. If this is an emergency, call your local emergency number.", thanks: 'Anytime! Looking after you is my favourite hobby.', snooze: m => `Snoozed for ${m} minutes. I'll be back, like a very polite alarm clock.`, vital: (k, v) => `Logged your ${k}: ${v}. Nice work tracking it.`, added: (m, t) => `Added ${m} at ${t}. Your pill box just got a new roommate.`, unk: 'I missed that, but I learn fast! Try "I took my medicine", "what\'s next" or "add Vitamin D at 9 pm".' },
-  hi: { hi: n => `नमस्ते ${n}! मैं MedMate हूँ, आपकी दवाइयों का साथी।`, take: (m, x) => `वाह! ${m} दर्ज हो गई। +${x} XP। आपकी सेहत ने ताली बजाई!`, nomatch: 'यह दवा मुझे सूची में नहीं मिली। ऐप में दिखने वाला नाम बोलकर देखें।', nothing: 'अभी कोई दवा लेने का समय नहीं है। आराम करें!', next: (m, t) => `अगली दवा: ${m}, ${t} बजे। मैं याद दिला दूँगा।`, none: 'आज की सारी दवाइयाँ हो चुकी हैं। शाबाश!', streak: (s, l) => `आपकी ${s} दिन की स्ट्रीक है और लेवल ${l}। ऐसे ही चलते रहें!`, sos: 'मैं आपके परिवार को अभी सूचित कर रहा हूँ। घबराइए मत, मदद आ रही है। आपात स्थिति हो तो स्थानीय आपातकालीन नंबर पर कॉल करें।', thanks: 'कभी भी! आपका ख्याल रखना मेरा पसंदीदा काम है।', snooze: m => `${m} मिनट के लिए टाल दिया। मैं फिर याद दिलाऊँगा।`, vital: (k, v) => `${k} दर्ज हो गया: ${v}।`, added: (m, t) => `${m} को ${t} पर जोड़ दिया।`, unk: 'मैं समझ नहीं पाया। कहिए "मैंने दवा ले ली" या "अगली दवा कौन सी है"।' },
-  te: { hi: n => `హలో ${n}! నేను MedMate, మీ మందుల నేస్తాన్ని.`, take: (m, x) => `సూపర్! ${m} నమోదైంది. +${x} XP. మీ ఆరోగ్యం చప్పట్లు కొడుతోంది!`, nomatch: 'ఆ మందు మీ జాబితాలో కనిపించలేదు. యాప్‌లో ఉన్న పేరు చెప్పండి.', nothing: 'ఇప్పుడు వేసుకోవాల్సిన మందులు ఏమీ లేవు. విశ్రాంతి తీసుకోండి!', next: (m, t) => `తర్వాతి మందు: ${m}, ${t} కి. నేను గుర్తు చేస్తాను.`, none: 'ఈ రోజు మందులన్నీ అయిపోయాయి. శభాష్!', streak: (s, l) => `మీ స్ట్రీక్ ${s} రోజులు, లెవల్ ${l}. ఇలాగే కొనసాగించండి!`, sos: 'మీ కుటుంబ సభ్యులకు ఇప్పుడే తెలియజేస్తున్నాను. భయపడకండి, సహాయం వస్తోంది. అత్యవసరమైతే స్థానిక అత్యవసర నంబర్‌కు కాల్ చేయండి.', thanks: 'ఎప్పుడైనా! మిమ్మల్ని చూసుకోవడం నాకు ఇష్టం.', snooze: m => `${m} నిమిషాలు వాయిదా వేశాను. మళ్లీ గుర్తు చేస్తాను.`, vital: (k, v) => `${k} నమోదైంది: ${v}.`, added: (m, t) => `${m} ను ${t} కి చేర్చాను.`, unk: 'నాకు అర్థం కాలేదు. "నేను మందు వేసుకున్నాను" లేదా "తర్వాతి మందు ఏది" అని చెప్పండి.' },
-  es: { hi: n => `¡Hola ${n}! Soy MedMate, tu compañero de pastillas.`, take: (m, x) => `¡Listo! ${m} registrada. +${x} XP. ¡Tu salud te aplaude!`, nomatch: 'No encuentro ese medicamento en tu lista. ¿Puedes decir su nombre como aparece en la app?', nothing: 'No toca ninguna pastilla ahora. ¡A disfrutar del descanso!', next: (m, t) => `Lo siguiente: ${m} a las ${t}. Yo te aviso.`, none: 'Ya terminaste todo por hoy. ¡Eres una leyenda!', streak: (s, l) => `Llevas ${s} días de racha y nivel ${l}. ¡Que no se apague la llama!`, sos: 'Avisando a tu círculo de cuidado ahora mismo. Tranquilo, llega ayuda. Si es una emergencia, llama a tu número de emergencias.', thanks: '¡Cuando quieras! Cuidarte es mi pasatiempo favorito.', snooze: m => `Pospuesto ${m} minutos. Vuelvo enseguida.`, vital: (k, v) => `${k} registrado: ${v}.`, added: (m, t) => `${m} añadido a las ${t}.`, unk: 'No te entendí. Prueba con "ya tomé mi medicina" o "cuál es la siguiente".' }
+  en: { hi: n => `Hey ${n}! MedMate at your service. Pills don't take themselves (I checked).`, take: (m, x) => `Boom! ${m} logged. +${x} XP. Your future self just sent a thank-you note.`, nomatch: "Hmm, I can't spot that medicine in your list. Try saying the name as it appears in the app.", nothing: "Nothing is due right now, so no tablets needed. Enjoy the free time!", next: (m, t) => `Next up: ${m} at ${t}. I'll nudge you, promise.`, none: "You're all done for today. Absolute legend behaviour!", streak: (s, l) => `You're on a ${s}-day streak at Level ${l}. Keep that flame alive!`, sos: "Alerting your care circle right now. Stay calm, help is on the way. If this is an emergency, call your local emergency number.", notyet: 'Okay, I have not logged anything. Once you have taken it, say "I took my medicine".', thanks: 'Anytime! Looking after you is my favourite hobby.', snooze: m => `Snoozed for ${m} minutes. I'll be back, like a very polite alarm clock.`, vital: (k, v) => `Logged your ${k}: ${v}. Nice work tracking it.`, added: (m, t) => `Added ${m} at ${t}. Your pill box just got a new roommate.`, unk: 'I missed that, but I learn fast! Try "I took my medicine", "what\'s next" or "add Vitamin D at 9 pm".' },
+  hi: { hi: n => `नमस्ते ${n}! मैं MedMate हूँ, आपकी दवाइयों का साथी।`, take: (m, x) => `वाह! ${m} दर्ज हो गई। +${x} XP। आपकी सेहत ने ताली बजाई!`, nomatch: 'यह दवा मुझे सूची में नहीं मिली। ऐप में दिखने वाला नाम बोलकर देखें।', nothing: 'अभी कोई दवा लेने का समय नहीं है। आराम करें!', next: (m, t) => `अगली दवा: ${m}, ${t} बजे। मैं याद दिला दूँगा।`, none: 'आज की सारी दवाइयाँ हो चुकी हैं। शाबाश!', streak: (s, l) => `आपकी ${s} दिन की स्ट्रीक है और लेवल ${l}। ऐसे ही चलते रहें!`, sos: 'मैं आपके परिवार को अभी सूचित कर रहा हूँ। घबराइए मत, मदद आ रही है। आपात स्थिति हो तो स्थानीय आपातकालीन नंबर पर कॉल करें।', notyet: 'ठीक है, मैंने कुछ दर्ज नहीं किया। दवा लेने के बाद कहिए "मैंने दवा ले ली"।', thanks: 'कभी भी! आपका ख्याल रखना मेरा पसंदीदा काम है।', snooze: m => `${m} मिनट के लिए टाल दिया। मैं फिर याद दिलाऊँगा।`, vital: (k, v) => `${k} दर्ज हो गया: ${v}।`, added: (m, t) => `${m} को ${t} पर जोड़ दिया।`, unk: 'मैं समझ नहीं पाया। कहिए "मैंने दवा ले ली" या "अगली दवा कौन सी है"।' },
+  te: { hi: n => `హలో ${n}! నేను MedMate, మీ మందుల నేస్తాన్ని.`, take: (m, x) => `సూపర్! ${m} నమోదైంది. +${x} XP. మీ ఆరోగ్యం చప్పట్లు కొడుతోంది!`, nomatch: 'ఆ మందు మీ జాబితాలో కనిపించలేదు. యాప్‌లో ఉన్న పేరు చెప్పండి.', nothing: 'ఇప్పుడు వేసుకోవాల్సిన మందులు ఏమీ లేవు. విశ్రాంతి తీసుకోండి!', next: (m, t) => `తర్వాతి మందు: ${m}, ${t} కి. నేను గుర్తు చేస్తాను.`, none: 'ఈ రోజు మందులన్నీ అయిపోయాయి. శభాష్!', streak: (s, l) => `మీ స్ట్రీక్ ${s} రోజులు, లెవల్ ${l}. ఇలాగే కొనసాగించండి!`, sos: 'మీ కుటుంబ సభ్యులకు ఇప్పుడే తెలియజేస్తున్నాను. భయపడకండి, సహాయం వస్తోంది. అత్యవసరమైతే స్థానిక అత్యవసర నంబర్‌కు కాల్ చేయండి.', notyet: 'సరే, నేను ఏమీ నమోదు చేయలేదు. మందు వేసుకున్నాక "నేను మందు వేసుకున్నాను" అని చెప్పండి.', thanks: 'ఎప్పుడైనా! మిమ్మల్ని చూసుకోవడం నాకు ఇష్టం.', snooze: m => `${m} నిమిషాలు వాయిదా వేశాను. మళ్లీ గుర్తు చేస్తాను.`, vital: (k, v) => `${k} నమోదైంది: ${v}.`, added: (m, t) => `${m} ను ${t} కి చేర్చాను.`, unk: 'నాకు అర్థం కాలేదు. "నేను మందు వేసుకున్నాను" లేదా "తర్వాతి మందు ఏది" అని చెప్పండి.' },
+  es: { hi: n => `¡Hola ${n}! Soy MedMate, tu compañero de pastillas.`, take: (m, x) => `¡Listo! ${m} registrada. +${x} XP. ¡Tu salud te aplaude!`, nomatch: 'No encuentro ese medicamento en tu lista. ¿Puedes decir su nombre como aparece en la app?', nothing: 'No toca ninguna pastilla ahora. ¡A disfrutar del descanso!', next: (m, t) => `Lo siguiente: ${m} a las ${t}. Yo te aviso.`, none: 'Ya terminaste todo por hoy. ¡Eres una leyenda!', streak: (s, l) => `Llevas ${s} días de racha y nivel ${l}. ¡Que no se apague la llama!`, sos: 'Avisando a tu círculo de cuidado ahora mismo. Tranquilo, llega ayuda. Si es una emergencia, llama a tu número de emergencias.', notyet: 'De acuerdo, no he registrado nada. Cuando la tomes, di "ya tomé mi medicina".', thanks: '¡Cuando quieras! Cuidarte es mi pasatiempo favorito.', snooze: m => `Pospuesto ${m} minutos. Vuelvo enseguida.`, vital: (k, v) => `${k} registrado: ${v}.`, added: (m, t) => `${m} añadido a las ${t}.`, unk: 'No te entendí. Prueba con "ya tomé mi medicina" o "cuál es la siguiente".' }
 };
 const JOKES = ["Why did the pill go to school? To get a little tablet-ure education.", "I told my pill box a secret. It said: don't worry, I'm good at keeping compartments.", "Doctor: you need more fibre. Me: I need more snooze buttons.", "What do you call a medicine that tells jokes? A laugh-ative."];
 const fmt12 = t => { const [h, m] = t.split(':').map(Number); return `${h % 12 || 12}:${p2(m)} ${h < 12 ? 'AM' : 'PM'}`; };
 
 function context(p) {
-  const s = stats(p), items = scheduleFor(p, ymd(new Date())).map(it => ({ medicine: it.name, dose: it.dose, time: it.time, status: statusOf(it, p) }));
+  const s = stats(p), items = currentItems(p).map(it => ({ medicine: it.name, dose: it.dose, time: it.time, status: statusOf(it, p) }));
   return { name: p.name, now: hm(new Date()), today: items, medicines: db.meds.filter(m => m.userId === p.id && m.active).map(m => m.name), streak: s.streak, level: s.level, adherence7: s.adh7 };
 }
+// Latin words must start at a word boundary, so "isosorbide" is not "sos" and "they" is not "hey".
+const hasWord = (t, w) => /\p{Script=Latin}/u.test(w) ? new RegExp(`(?<!\\p{L})${w}${w === 'sos' ? '(?!\\p{L})' : ''}`, 'u').test(t) : t.includes(w);
+// "I haven't taken it" and "have I taken it?" must never log a dose.
+const NEGATED = /(?<!\p{L})(not|never|no|forgot|forget|(?:have|has|had|did|do|does|could|can|was)n?'?t|nahi|nahin|nunca|não|pas|nicht|keine?)(?!\p{L})|नहीं|मत |లేదు|இல்லை|لم |لا /u;
+const ASKING = /[?？؟]|^\s*(have|has|did|do|does|was|when|what|which|should|can|if) |(?<!\p{L})(if|whether) i /u;
+const PILL_WORD = /(?<!\p{L})(medicines?|medications?|meds?|tablets?|pills?|capsules?|doses?|syrup|drops|insulin|injection|inhaler)(?!\p{L})/u;
 function localAssist(u, p, text, ctx, hint) {
-  const lang = detect(text, hint), L = T[lang.slice(0, 2)] || T.en, t = ' ' + text.toLowerCase() + ' ';
-  const has = k => KW[k].some(w => t.includes(w));
+  const lang = detect(text, hint), L = T[lang.slice(0, 2)] || T.en, t = ' ' + text.toLowerCase().replace(/’/g, "'") + ' ';
+  const has = k => KW[k].some(w => hasWord(t, w));
   const actions = [], first = p.name.split(' ')[0];
   const out = (reply, acts = actions) => ({ reply, lang: T[lang.slice(0, 2)] ? lang : 'en-US', actions: acts, engine: 'local' });
   if (has('sos')) { sos(p); return out(L.sos, [{ type: 'sos' }]); }
@@ -287,23 +330,27 @@ function localAssist(u, p, text, ctx, hint) {
   if (add) {
     let h = +add[2]; const mi = add[3] || '00', ap = (add[4] || '').toLowerCase();
     if (ap === 'pm' && h < 12) h += 12; if (ap === 'am' && h === 12) h = 0;
+    if (h > 23 || +mi > 59) return out(L.unk);
     const m = addMed(p, { name: add[1].replace(/\b\w/g, c => c.toUpperCase()), times: [`${p2(h)}:${mi}`], stock: 30 });
     return out(L.added(m.name, fmt12(m.times[0])), [{ type: 'add_med' }]);
   }
   if (has('snooze')) { const it = snoozeNext(p, 10); return out(it ? L.snooze(10) : L.nothing, [{ type: 'snooze' }]); }
-  if (has('take')) {
-    const named = ctx.medicines.find(n => t.includes(n.toLowerCase()));
+  const named = ctx.medicines.find(n => t.includes(n.toLowerCase()));
+  const vague = /(?<!\p{L})(i had|i ate|just had)(?!\p{L})/u.test(t) && !/(?<!\p{L})(took|taken|swallowed)(?!\p{L})/u.test(t) && !named && !PILL_WORD.test(t);
+  const took = has('take') && !vague, asking = ASKING.test(t);
+  if (took && !asking && NEGATED.test(t)) return out(L.notyet);
+  if (took && !asking) {
     const r = takeByName(p, named, 'voice');
     if (r.ok) return out(L.take(r.item.name, r.xp), [{ type: 'take' }]);
     return out(r.error === 'nomatch' ? L.nomatch : L.nothing);
   }
   if (has('streak')) return out(L.streak(ctx.streak, ctx.level));
-  if (has('next') || has('today')) {
-    if (has('today') && !has('next')) {
+  if (took || has('next') || has('today')) {
+    if (!has('next')) {
       const l = ctx.today.map(i => `${i.medicine} ${fmt12(i.time)} (${i.status})`).join(', ');
       return out(l ? `Today: ${l}.` : L.none);
     }
-    const nx = scheduleFor(p, ymd(new Date())).find(i => !i.log && ['due', 'upcoming', 'snoozed'].includes(statusOf(i, p)));
+    const nx = currentItems(p).find(i => !i.log && ['due', 'upcoming', 'snoozed'].includes(statusOf(i, p)));
     return out(nx ? L.next(nx.name, fmt12(nx.time)) : L.none);
   }
   if (has('joke')) return out(JOKES[Math.floor(Math.random() * JOKES.length)], [{ type: 'none' }]);
@@ -321,7 +368,7 @@ async function claudeAssist(u, p, text, history, ctx) {
   const system = `You are MedMate, the warm, witty voice of a medication-reminder app. You understand ANY language and ALWAYS reply in the language and script the user used. Keep replies to 1-3 short sentences: playful, caring, a little funny, at most 2 emoji. Never diagnose or change doses; for symptoms or medical decisions suggest a doctor or pharmacist. For emergencies (chest pain, trouble breathing, stroke signs, "SOS") use the sos action.
 Return ONLY JSON: {"reply": string, "lang": BCP-47 code of the reply language such as "te-IN", "actions": [...]}.
 Allowed actions: {"type":"take","medName":string|null} (user says they took a medicine; null means the closest due one), {"type":"add_med","name":string,"dose":string,"times":["HH:MM" 24h]}, {"type":"vital","vtype":"bp"|"sugar"|"weight"|"pulse"|"mood","value":number,"value2":number|null}, {"type":"sos"}, {"type":"snooze","minutes":number}, {"type":"navigate","page":"today"|"meds"|"insights"|"box"|"health"|"circle"|"report"|"settings"}, {"type":"none"}.
-Only emit an action when the user clearly asked for it. App data right now: ${JSON.stringify(ctx)}`;
+Only emit an action when the user clearly asked for it. Never emit take when they ask whether they took a dose or say they have not taken it. App data right now: ${JSON.stringify(ctx)}`;
   const msgs = (history || []).slice(-6).filter(m => m && ['user', 'assistant'].includes(m.role) && m.content).map(m => ({ role: m.role, content: String(m.content).slice(0, 500) }));
   while (msgs.length && msgs[0].role !== 'user') msgs.shift();
   const clean = []; msgs.forEach(m => { if (!clean.length || clean[clean.length - 1].role !== m.role) clean.push(m); });
@@ -411,7 +458,7 @@ app.put('/api/settings', auth, R((req, res) => {
   const u = req.user, b = req.body || {};
   if (b.name) u.name = String(b.name).slice(0, 40);
   if (b.lang) u.lang = String(b.lang).slice(0, 10);
-  if (b.grace) u.grace = Math.max(1, Math.min(180, +b.grace));
+  if (+b.grace) u.grace = Math.max(1, Math.min(180, Math.round(+b.grace)));
   save(); res.json({ user: pub(u) });
 }));
 app.post('/api/link', auth, R((req, res) => {
@@ -431,14 +478,14 @@ app.post('/api/nudge', auth, R((req, res) => {
 app.get('/api/today', auth, R((req, res) => {
   const p = patientOf(req, res); if (!p) return;
   const date = ymd(new Date()), now = Date.now();
-  const items = scheduleFor(p, date).map(it => ({ ...it, status: statusOf(it, p, now), snooze: snoozes[key(it, p)] || 0 }));
+  const items = currentItems(p).map(it => ({ ...it, status: statusOf(it, p, now), snooze: snoozes[key(it, p)] || 0 }));
   const taken = items.filter(i => i.status === 'taken').length, s = stats(p);
   res.json({ date, patient: pub(p), items, total: items.length, taken, next: items.find(i => ['due', 'snoozed', 'upcoming'].includes(i.status)) || null, streak: s.streak, xp: s.xp, level: s.level, into: s.into, aiReady: !!KEY });
 }));
 app.post('/api/dose', auth, R((req, res) => {
   const p = patientOf(req, res); if (!p) return;
   const b = req.body || {}, before = Math.floor((p.xp || 0) / 100);
-  if (b.status === 'snoozed') { const it = scheduleFor(p, b.date || ymd(new Date())).find(i => i.medId === b.medId && i.time === b.time); if (it) { snoozes[key(it, p)] = (snoozes[key(it, p)] || 0) + (+b.minutes || 10); notifyCircle(p, 'snooze', { name: it.name, minutes: +b.minutes || 10 }); } return res.json({ ok: true }); }
+  if (b.status === 'snoozed') { const it = scheduleFor(p, b.date || ymd(new Date())).find(i => !i.log && i.medId === b.medId && i.time === b.time); if (it) snoozeItem(p, it, b.minutes); return res.json({ ok: true }); }
   const r = recordDose(p, { medId: b.medId, time: b.time, date: b.date, status: b.status === 'skipped' ? 'skipped' : 'taken', via: req.user.role === 'caregiver' ? 'caregiver' : 'app' });
   if (r.error) return res.status(400).json(r);
   res.json({ ...r, leveledUp: Math.floor((p.xp || 0) / 100) > before });
@@ -454,7 +501,7 @@ app.put('/api/meds/:id', auth, R((req, res) => {
   const p = patientOf(req, res); if (!p) return;
   const m = db.meds.find(x => x.id === req.params.id && x.userId === p.id); if (!m) return res.status(404).json({ error: 'Medicine not found' });
   const b = medBody({ ...m, ...req.body }); if (!b.name || !b.times.length) return res.status(400).json({ error: 'A medicine needs a name and at least one time.' });
-  Object.assign(m, b); save(); res.json({ med: m });
+  editMed(m, b); res.json({ med: m });
 }));
 app.post('/api/meds/:id/refill', auth, R((req, res) => {
   const p = patientOf(req, res); if (!p) return;
@@ -543,6 +590,7 @@ app.post('/api/scan', auth, R(async (req, res) => {
   res.json(JSON.parse(raw.slice(raw.indexOf('{'), raw.lastIndexOf('}') + 1)));
 }));
 
+app.all('/api/*', (req, res) => res.status(404).json({ error: 'Not found' }));
 app.get('*', (req, res) => res.sendFile(path.join(__dirname, 'public', 'index.html')));
 
 if (require.main === module) {

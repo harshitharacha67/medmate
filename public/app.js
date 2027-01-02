@@ -63,7 +63,7 @@ document.addEventListener('pointermove', e => { const t = e.target.closest && e.
 document.addEventListener('pointerout', e => { const t = e.target.closest && e.target.closest('.tilt'); if (t && !t.contains(e.relatedTarget)) t.style.transform = ''; });
 document.addEventListener('click', e => { const b = e.target.closest('[data-act]'); if (!b || !acts[b.dataset.act]) return; Promise.resolve(acts[b.dataset.act](b, e)).catch(err => toast(esc(err.message), 'bad')); });
 document.addEventListener('submit', e => { const f = e.target.dataset.form; if (!f || !forms[f]) return; e.preventDefault(); Promise.resolve(forms[f](e.target, e)).catch(err => { const x = e.target.querySelector('.err'); if (x) x.textContent = err.message; else toast(esc(err.message), 'bad'); }); });
-document.addEventListener('change', e => { if (e.target.id === 'vt') { const t = e.target.value; $('#v2f').style.display = t === 'bp' ? '' : 'none'; $('#l1').textContent = t === 'bp' ? 'Systolic (top)' : 'Value'; } if (e.target.id === 'psel') { S.pid = e.target.value; localStorage.setItem('mm_pid', S.pid); S.chat = []; show(S.page); } if (e.target.id === 'vl') { S.vlang = e.target.value; localStorage.setItem('mm_vlang', S.vlang); } });
+document.addEventListener('change', e => { if (e.target.id === 'vt') { const t = e.target.value; $('#v2f').style.display = t === 'bp' ? '' : 'none'; $('#v2').required = t === 'bp'; $('#l1').textContent = t === 'bp' ? 'Systolic (top)' : 'Value'; } if (e.target.id === 'psel') { S.pid = e.target.value; localStorage.setItem('mm_pid', S.pid); S.chat = []; show(S.page); } if (e.target.id === 'vl') { S.vlang = e.target.value; localStorage.setItem('mm_vlang', S.vlang); } });
 document.addEventListener('keydown', e => { if (e.key === 'Escape') { closeModal(); $('#va') && $('#va').classList.remove('open'); } });
 
 function modal(html, cls = '') { closeModal(); const m = document.createElement('div'); m.className = 'modal'; m.innerHTML = `<div class="sheet ${cls}" role="dialog" aria-modal="true">${html}</div>`; m.addEventListener('mousedown', e => { if (e.target === m) closeModal(); }); document.body.appendChild(m); const f = $('input,select,textarea', m); if (f) setTimeout(() => f.focus(), 60); return m; }
@@ -93,7 +93,7 @@ acts.demo = async b => start(await api('/auth/login', { body: { email: b.dataset
 forms.login = async f => start(await api('/auth/login', { body: Object.fromEntries(new FormData(f)) }));
 forms.reg = async f => start(await api('/auth/register', { body: Object.fromEntries(new FormData(f)) }));
 async function start(j) { S.token = j.token; localStorage.setItem('mm_token', j.token); S.page = 'today'; await boot(); }
-function logout() { localStorage.removeItem('mm_token'); S.token = null; S.user = null; S.chat = []; if (S.es) S.es.close(); speechSynthesis && speechSynthesis.cancel(); renderAuth(); }
+function logout() { localStorage.removeItem('mm_token'); S.token = null; S.user = null; S.chat = []; if (S.es) S.es.close(); if (window.speechSynthesis) speechSynthesis.cancel(); renderAuth(); }
 acts.logout = logout;
 
 // ------------------------------------------------------------ shell
@@ -124,6 +124,7 @@ acts.theme = () => setTheme(document.documentElement.dataset.theme === 'dark' ? 
 let ticker;
 async function show(page, keep) {
   S.page = page; $$('[data-act=nav]').forEach(b => b.classList.toggle('on', b.dataset.p === page)); $('#ttl').textContent = TITLES[page];
+  const tab = $('.tabs .on'); if (tab) tab.parentElement.scrollLeft = tab.offsetLeft - (tab.parentElement.clientWidth - tab.offsetWidth) / 2;
   const v = $('#view'), y = scrollY; v.classList.remove('in'); v.classList.toggle('still', !!keep);
   let html;
   try {
@@ -173,7 +174,7 @@ acts.demodose = async () => { const t = new Date(Date.now() + 60000), hh = `${p2
 const medCard = m => { const pct = Math.min(100, Math.round(m.daysLeft / 30 * 100)); return `<article class="card med tilt" style="--c:${m.color}"><div class="sp"><h3>${esc(m.name)}</h3><span class="chip">${esc(m.dose || m.form)}</span></div><div class="times">${m.times.map(t => `<span class="chip">${ico('clock')} ${fmt12(t)}</span>`).join('')}</div><div><div class="sp"><small class="muted">${m.stock} left</small><small><b>${m.daysLeft >= 99 ? '' : 'about ' + m.daysLeft + (m.daysLeft === 1 ? ' day' : ' days')}</b></small></div><div class="stock ${m.daysLeft <= 3 ? 'low' : ''}"><i style="width:${pct}%"></i></div></div>${m.notes ? `<small class="muted">${esc(m.notes)}</small>` : ''}<div class="row" style="gap:8px"><button class="btn ghost sm" data-act="editmed" data-id="${m.id}">${ico('edit')} Edit</button><button class="btn ghost sm" data-act="refill" data-id="${m.id}">${ico('plus')} Refill</button><button class="btn ghost sm" data-act="delmed" data-id="${m.id}" aria-label="Delete ${esc(m.name)}">${ico('trash')}</button></div></article>`; };
 PAGES.meds = async () => {
   const d = await api(P('/meds')); S.meds = d.meds;
-  return `<div class="sp"><p class="muted" style="margin:0">${d.meds.length} active medicine${d.meds.length === 1 ? '' : 's'}</p><div class="row" style="flex:none"><button class="btn ghost" data-act="scan">${ico('scan')} Scan prescription</button><button class="btn" data-act="addmed">${ico('plus')} Add medicine</button></div></div>
+  return `<div class="sp"><p class="muted" style="margin:0">${d.meds.length} active medicine${d.meds.length === 1 ? '' : 's'}</p><div class="row medacts"><button class="btn ghost" data-act="scan">${ico('scan')} Scan prescription</button><button class="btn" data-act="addmed">${ico('plus')} Add medicine</button></div></div>
   <div class="gap">${d.interactions.map(i => `<div class="warn">${ico('alert')}<div><b>${esc(i.a)} and ${esc(i.b)}</b><br><span>${esc(i.note)} Please check with a doctor or pharmacist.</span></div></div>`).join('')}</div>
   <div class="grid3">${d.meds.map(medCard).join('') || `<div class="card empty" style="grid-column:1/-1">${ico('pill')}<h3>Your pill box is empty</h3><p class="muted">Add your first medicine to start the reminders.</p></div>`}</div>`;
 };
@@ -259,7 +260,7 @@ function lineChart(series, colors) {
 const VN = { bp: 'Blood pressure', sugar: 'Blood sugar', weight: 'Weight', pulse: 'Pulse', mood: 'Mood' };
 PAGES.health = async () => {
   const { vitals } = await api(P('/vitals')), bp = vitals.filter(v => v.type === 'bp').slice(-10), sg = vitals.filter(v => v.type === 'sugar').slice(-10);
-  return `<div class="grid2"><section class="card"><h3>Log a reading</h3><form data-form="vital" class="gap"><div class="field"><label for="vt">What are you logging?</label><select name="type" id="vt"><option value="bp">Blood pressure</option><option value="sugar">Blood sugar (mg/dL)</option><option value="weight">Weight (kg)</option><option value="pulse">Pulse (bpm)</option><option value="mood">Mood (1 to 5)</option></select></div><div class="row"><div class="field"><label id="l1" for="v1">Systolic (top)</label><input id="v1" name="value" type="number" step="any" required></div><div class="field" id="v2f"><label for="v2">Diastolic (bottom)</label><input id="v2" name="value2" type="number"></div></div><p class="err"></p><button class="btn">Save reading</button></form></section>
+  return `<div class="grid2"><section class="card"><h3>Log a reading</h3><form data-form="vital" class="gap"><div class="field"><label for="vt">What are you logging?</label><select name="type" id="vt"><option value="bp">Blood pressure</option><option value="sugar">Blood sugar (mg/dL)</option><option value="weight">Weight (kg)</option><option value="pulse">Pulse (bpm)</option><option value="mood">Mood (1 to 5)</option></select></div><div class="row"><div class="field"><label id="l1" for="v1">Systolic (top)</label><input id="v1" name="value" type="number" step="any" required></div><div class="field" id="v2f"><label for="v2">Diastolic (bottom)</label><input id="v2" name="value2" type="number" required></div></div><p class="err"></p><button class="btn">Save reading</button></form></section>
   <section class="card"><h3>Blood pressure trend</h3>${lineChart([bp.map(v => v.value), bp.map(v => v.value2)], ['#A71F13', '#D88B79'])}<small class="muted">Red is the top number, coral the bottom.</small></section></div>
   <div class="grid2 gap"><section class="card"><h3>Blood sugar trend</h3>${lineChart([sg.map(v => v.value)], ['#A71F13'])}</section><section class="card"><h3>Recent readings</h3>${vitals.slice().reverse().slice(0, 8).map(v => `<div class="vt"><span><b>${VN[v.type]}</b><br><small class="muted">${new Date(v.at).toLocaleString()}</small></span><span><b>${v.value}${v.value2 ? '/' + v.value2 : ''}</b> <span class="flag ${v.flag}">${v.flag}</span></span></div>`).join('') || '<p class="muted">No readings yet.</p>'}</section></div>`;
 };
@@ -359,7 +360,7 @@ function connectEvents() {
   on('taken', d => { if (S.user.role === 'caregiver') toast(`${esc(d.patient)} took <b>${esc(d.name)}</b>${d.via === 'box' ? ' (via the smart box)' : ''}.`); refresh(); });
   on('skipped', refresh); on('snooze', refresh);
   on('box', d => toast(esc(d.msg), 'bad'));
-  on('sos', d => sosModal(d));
+  on('sos', d => { if (S.user.role === 'caregiver') sosModal(d); });
   on('alert', () => { S.unread++; updateDot(); const b = $('#bell'); if (b) { b.classList.remove('ring'); void b.offsetWidth; b.classList.add('ring'); } });
   on('nudge', d => { chime(); toast(`${ico('bell')} <b>${esc(d.from)}</b> sends a gentle nudge: take your medicine!`); say(`${d.from} says: please take your medicine.`, S.user.lang); });
 }

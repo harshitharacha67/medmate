@@ -9,7 +9,8 @@ body::before{background:var(--coral);top:-30vmax;left:-20vmax;opacity:.35}body::
 @keyframes drift{to{transform:translate3d(8vmax,6vmax,0) scale(1.15)}}
 h1,h2,h3,h4{font-family:var(--serif);margin:0;line-height:1.15;font-weight:700}
 button,input,select,textarea{font:inherit;color:inherit}
-.ic{width:20px;height:20px;flex:none;vertical-align:-4px}
+.ic{width:20px;height:20px;flex:none;vertical-align:-4px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}.va header>.ic{stroke:none}
+.medacts{flex:0 1 auto}
 .brand{display:flex;align-items:center;gap:10px;font:700 24px var(--serif)}.brand svg{width:40px;height:40px;filter:drop-shadow(0 6px 10px rgba(52,10,16,.35))}.brand i{font-style:normal;color:var(--brick)}[data-theme=dark] .brand i{color:var(--coral)}
 #confetti{position:fixed;inset:0;pointer-events:none;z-index:90}
 :focus-visible{outline:3px solid var(--coral);outline-offset:2px}
